@@ -349,12 +349,39 @@ fn parse_source(source: &str) -> Result<CstNode, String> {
     Ok(node_to_cst(tree.root_node(), source.as_bytes()))
 }
 
+/// The body of a one-line `"..."` literal that single quotes spell with the same value: no
+/// backslash (escapes differ), `$` (double quotes interpolate) or quote character.
+fn plain_double_quoted_body(text: &str) -> Option<&str> {
+    let body = text.strip_prefix('"')?.strip_suffix('"')?;
+    (!body.chars().any(|ch| matches!(ch, '\\' | '$' | '\'' | '"' | '\n' | '\r'))).then_some(body)
+}
+
+/// Hash a plain `"text"` literal as its `'text'` spelling, so a quote-style change keeps the
+/// literal's identity (and its parents'). The memo is keyed by CST node address and the
+/// converter reads it first; labels still show the source as written. Literals whose value
+/// depends on the quotes keep their own hash.
+fn seed_plain_string_hashes(node: &CstNode, memo: &mut std::collections::HashMap<usize, String>) {
+    if node.node_type == "string" {
+        if let Some(body) = node.text.as_deref().and_then(plain_double_quoted_body) {
+            let mut single = node.clone();
+            single.text = Some(format!("'{body}'"));
+            let hash = structural_hash_with_memo(&single, &mut std::collections::HashMap::new());
+            memo.insert(node as *const CstNode as usize, hash);
+            return;
+        }
+    }
+    for child in &node.children {
+        seed_plain_string_hashes(child, memo);
+    }
+}
+
 fn process_impl(source: &str) -> String {
     let root: CstNode = match parse_source(source) {
         Ok(n) => n,
         Err(e) => return error_envelope(&e),
     };
     let mut memo: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    seed_plain_string_hashes(&root, &mut memo);
     let sem = match convert(&root, "0", None, &mut memo) {
         Some(n) => n,
         None => return r#"{"error":"Empty semantic tree"}"#.to_string(),
@@ -536,5 +563,54 @@ mod depth_limit_tests {
     fn json_depth_skips_strings() {
         assert_eq!(json_depth(r#"{"a":["[[[{"]}"#), 2);
         assert_eq!(json_depth(r#"{"a":"\"[["}"#), 1);
+    }
+}
+
+#[cfg(test)]
+mod quote_spelling_tests {
+    use super::*;
+
+    fn hashes(source: &str) -> Vec<(String, String)> {
+        let tree: serde_json::Value = serde_json::from_str(&process_impl(source)).unwrap();
+        let mut out = Vec::new();
+        fn walk(node: &serde_json::Value, out: &mut Vec<(String, String)>) {
+            if node["node_type"] == "string" {
+                out.push((node["label"].as_str().unwrap_or("").to_owned(),
+                    node["structural_hash"].as_str().unwrap().to_owned()));
+            }
+            for child in node["children"].as_array().into_iter().flatten() {
+                walk(child, out);
+            }
+        }
+        walk(&tree, &mut out);
+        out.push(("<root>".into(), tree["structural_hash"].as_str().unwrap().to_owned()));
+        out
+    }
+
+    #[test]
+    fn plain_quote_spelling_keeps_the_literal_hash() {
+        let single = hashes("notify { 'thisisa[bug]': }\n");
+        let double = hashes("notify { \"thisisa[bug]\": }\n");
+        assert_eq!(single.len(), double.len());
+        for (a, b) in single.iter().zip(&double) {
+            assert_eq!(a.1, b.1, "{a:?} vs {b:?}");
+        }
+        assert!(double.iter().any(|(label, _)| label.contains('"')), "labels keep the source spelling");
+    }
+
+    #[test]
+    fn quote_sensitive_literals_keep_distinct_hashes() {
+        for body in ["a\\nb", "$x", "${x}"] {
+            let single = hashes(&format!("notify {{ '{body}': }}\n"));
+            let double = hashes(&format!("notify {{ \"{body}\": }}\n"));
+            assert_ne!(single.last().unwrap().1, double.last().unwrap().1, "{body}");
+        }
+    }
+
+    #[test]
+    fn value_change_changes_the_hash() {
+        let a = hashes("notify { 'a': }\n");
+        let b = hashes("notify { \"b\": }\n");
+        assert_ne!(a.last().unwrap().1, b.last().unwrap().1);
     }
 }
